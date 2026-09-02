@@ -52,7 +52,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-pip \
     && rm -rf /var/lib/apt/lists/*
 
-# Layer 2: Chrome dependencies (Playwright will provide the binary)
+# Layer 2: Chrome dependencies (Playwright will provide the binary on both amd64 and arm64)
 RUN apt-get update && apt-get install -y --no-install-recommends \
        libnss3 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libdrm2 \
        libxkbcommon0 libxcomposite1 libxdamage1 libxrandr2 libgbm1 \
@@ -74,6 +74,8 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && ! command -v npx \
     && rm -rf /home/sandbox/.npm /var/lib/apt/lists/*
 
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+
 # Layer 4: Playwright + Scrapling + websockify
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
@@ -82,7 +84,9 @@ RUN pip install --break-system-packages \
     playwright \
     "scrapling[fetchers]" \
     websockify \
-    && playwright install chromium
+    && playwright install-deps chromium \
+    && playwright install chromium \
+    && rm -rf /var/lib/apt/lists/*
 RUN scrapling install || true
 
 # Playwright's layout changed (chrome-linux -> chrome-linux64), so locate the
@@ -104,6 +108,12 @@ RUN git_url="https://github.com/novnc/noVNC.git" && \
 # Layer 6: reach-supervisor binary
 COPY --from=builder /build/target/release/reach-supervisor /usr/local/bin/reach-supervisor
 COPY --from=builder /build/target/release/reach-browserd /usr/local/bin/reach-browserd
+
+COPY scripts/reach-chrome /usr/local/bin/reach-chrome
+RUN chmod +x /usr/local/bin/reach-chrome \
+    && mkdir -p /etc/chromium/policies/managed \
+    && chmod -R a+rX /opt/ms-playwright
+COPY config/chrome-policies.json /etc/chromium/policies/managed/reach.json
 
 # Layer 7: User + permissions + X11 socket dir
 RUN useradd -m -s /bin/bash sandbox \
