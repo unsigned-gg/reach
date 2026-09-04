@@ -28,3 +28,8 @@ lcov.info
 tarpaulin-report.html
 
 handoff.md
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
