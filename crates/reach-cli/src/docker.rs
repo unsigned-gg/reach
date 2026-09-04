@@ -394,13 +394,13 @@ pub fn config_from_inspect(
 // ═══════════════════════════════════════════════════════════
 
 /// Resolve an override before falling back to Bollard's platform-local default.
-pub fn resolve_docker_socket(explicit: &str) -> Option<String> {
+pub fn resolve_docker_socket(explicit: Option<&str>) -> Option<String> {
     let config_dir = std::env::var_os("DOCKER_CONFIG")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".docker")));
     resolve_docker_socket_with_env(
-        explicit,
+        explicit.unwrap_or(""),
         std::env::var("DOCKER_HOST").ok().as_deref(),
         std::env::var("DOCKER_CONTEXT").ok().as_deref(),
         config_dir.as_deref(),
@@ -419,10 +419,11 @@ pub fn resolve_docker_socket_with_env(
     config_dir: Option<&std::path::Path>,
     runtime_dir: Option<&std::path::Path>,
 ) -> Option<String> {
-    if !explicit.is_empty() {
-        return Some(explicit.to_owned());
+    let explicit_trimmed = explicit.trim();
+    if !explicit_trimmed.is_empty() {
+        return Some(explicit_trimmed.to_owned());
     }
-    if let Some(host) = docker_host.filter(|host| !host.is_empty()) {
+    if let Some(host) = docker_host.map(str::trim).filter(|host| !host.is_empty()) {
         return Some(host.to_owned());
     }
     if let Some(dir) = config_dir {
@@ -472,9 +473,8 @@ pub struct DockerClient {
 }
 
 impl DockerClient {
-    pub fn new() -> Result<Self> {
-        let config = crate::config::ReachConfig::load();
-        let client = match resolve_docker_socket(&config.docker.socket) {
+    pub fn new(socket: Option<&str>) -> Result<Self> {
+        let client = match resolve_docker_socket(socket) {
             Some(host)
                 if host.starts_with("tcp://")
                     || host.starts_with("http://")

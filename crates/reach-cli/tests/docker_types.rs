@@ -628,3 +628,34 @@ fn resolve_docker_socket_runtime_fallback() {
         Some("unix:///selected.sock")
     );
 }
+
+#[test]
+fn resolve_docker_socket_falls_back_to_env_when_explicit_is_whitespace() {
+    let resolved =
+        resolve_docker_socket_with_env("   ", Some("unix:///env/docker.sock"), None, None, None);
+    assert_eq!(resolved.as_deref(), Some("unix:///env/docker.sock"));
+}
+
+#[test]
+fn resolve_docker_socket_returns_none_when_both_whitespace() {
+    let resolved = resolve_docker_socket_with_env("  ", Some("  "), None, None, None);
+    assert_eq!(resolved, None);
+}
+
+#[test]
+fn docker_config_socket_path_method() {
+    use reach_cli::config::ReachConfig;
+
+    let toml = r#"
+[docker]
+socket = "unix:///run/user/1000/docker.sock"
+"#;
+    let cfg: ReachConfig = toml::from_str(toml).unwrap();
+    assert_eq!(
+        cfg.docker.socket_path(),
+        Some("unix:///run/user/1000/docker.sock")
+    );
+
+    let default_cfg = ReachConfig::default();
+    assert_eq!(default_cfg.docker.socket_path(), None);
+}
