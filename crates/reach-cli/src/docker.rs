@@ -290,6 +290,7 @@ pub fn build_mounts(config: &SandboxConfig) -> Vec<Mount> {
 
 fn is_known_port(port: u16, screens: u32) -> bool {
     port == 8400
+        || port == 8401
         || (5900..5900 + screens as u16).contains(&port)
         || (6080..6080 + screens as u16).contains(&port)
 }
@@ -345,6 +346,7 @@ pub fn config_from_inspect(
         vnc: host_port("5900/tcp").unwrap_or(5900),
         novnc: host_port("6080/tcp").unwrap_or(6080),
         health: host_port("8400/tcp").unwrap_or(8400),
+        browserd: host_port("8401/tcp").unwrap_or(8401),
         extra: port_bindings
             .iter()
             .filter_map(|(container_port, bindings)| {
