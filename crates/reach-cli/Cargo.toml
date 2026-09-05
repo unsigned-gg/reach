@@ -42,3 +42,4 @@ reach-cdp = { path = "../reach-cdp" }
 reach-scraper = { path = "../reach-scraper" }
 image = { version = "0.25", default-features = false, features = ["png"] }
 fs4 = { version = "1.1.0", features = ["sync"] }
+libc = "0.2"
