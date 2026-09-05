@@ -13,6 +13,7 @@ pub struct ReachConfig {
     pub server: ServerConfig,
     pub docker: DockerConfig,
     pub scraper: ScraperConfig,
+    pub vault: VaultConfig,
 }
 
 /// Configuration for the host-side scraper integration (`reach-scraper`).
@@ -46,6 +47,14 @@ pub fn default_adaptive_memory_path() -> PathBuf {
             PathBuf::from(home).join(".local").join("share")
         });
     base.join("reach").join("adaptive.sqlite")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct VaultConfig {
+    /// Custom path to secrets.json vault file
+    #[serde(default)]
+    pub path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
