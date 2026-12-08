@@ -18,6 +18,11 @@ ignore = [
     # or drop prometheus in favour of a text-only exporter. Tracked in
     # the reach roadmap.
     "RUSTSEC-2024-0437",
+    # chrono 0.4.45 is marked unmaintained across all versions with no
+    # upstream upgrade path (pulled directly by reach-cli for RFC 3339
+    # container timestamps and transitively via bollard-stubs). Tracked
+    # for follow-up migration to jiff/time.
+    "RUSTSEC-2026-0543",
 ]
 
 # cargo-deny 0.14+ removed the `unlicensed` key; the tool now treats
