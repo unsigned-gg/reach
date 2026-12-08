@@ -95,6 +95,7 @@ jobs:
 
   docker-build-arm64:
     name: Docker Build (arm64)
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     needs: [rust]
     timeout-minutes: 45
