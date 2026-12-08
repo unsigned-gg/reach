@@ -25,6 +25,11 @@ The Dockerfile is a multi-stage build:
 | 6 | reach-supervisor binary | ~10 MB |
 | 7 | sandbox user + config files | <1 MB |
 
+Node.js and the `computer-use-mcp` executable remain available at runtime. npm
+provisions the image and is then removed, together with npx and npm's bundled
+dependencies. Add extra Node packages in the Dockerfile's provisioning layer before
+that cleanup; npm and npx are unavailable in a running sandbox.
+
 Total image size is approximately 1 GB.
 
 ## Docker Compose

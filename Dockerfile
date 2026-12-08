@@ -59,13 +59,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
        libpango-1.0-0 libcairo2 libasound2t64 libxshmfence1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Layer 3: Node.js + computer-use-mcp
+# Layer 3: Node.js + computer-use-mcp. npm is build-only: its bundled tar
+# has HIGH CVEs, and tar 8 is not compatible with npm's Node stream API.
+# Remove the installer after provisioning; the MCP executable runs with node.
 RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
-    && npm install -g npm@latest computer-use-mcp \
-    && npm --prefix /usr/lib/node_modules/computer-use-mcp install --no-save sharp@latest \
+    && npm install -g npm@12.2.3 computer-use-mcp@2.0.0 \
+    && npm --prefix /usr/lib/node_modules/computer-use-mcp install --omit=dev --no-save sharp@0.35.6 \
     && npm cache clean --force \
-    && rm -rf /var/lib/apt/lists/*
+    && npm uninstall -g npm \
+    && hash -r \
+    && test ! -d /usr/lib/node_modules/npm \
+    && ! command -v npm \
+    && ! command -v npx \
+    && rm -rf /home/sandbox/.npm /var/lib/apt/lists/*
 
 # Layer 4: Playwright + Scrapling + websockify
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright

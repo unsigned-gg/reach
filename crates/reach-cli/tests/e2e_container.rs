@@ -424,8 +424,33 @@ fn t27_node_version() {
 #[ignore]
 fn t28_computer_use_mcp() {
     ensure_container();
-    let out = sh_ok("npm list -g --depth=0 2>/dev/null | grep computer-use-mcp || echo missing");
-    assert!(!out.contains("missing"), "computer-use-mcp not installed");
+    // Exercise the installed CLI and native image addon, rather than npm's inventory.
+    let out = sh_ok(
+        r#"timeout 20s node --input-type=module <<'JS'
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+const require = createRequire('/usr/lib/node_modules/computer-use-mcp/package.json');
+const { Client } = await import(require.resolve('@modelcontextprotocol/sdk/client/index.js'));
+const { StdioClientTransport } = await import(require.resolve('@modelcontextprotocol/sdk/client/stdio.js'));
+const client = new Client({ name: 'reach-e2e', version: '1.0.0' });
+try {
+    await client.connect(new StdioClientTransport({ command: 'computer-use-mcp', env: process.env }));
+    const { tools } = await client.listTools();
+    assert(tools.some(tool => tool.name === 'computer'), 'computer tool missing');
+    const sharp = require('sharp');
+    const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'red' } })
+        .resize(1, 1).png().toBuffer();
+    const metadata = await sharp(png).metadata();
+    assert.equal(metadata.format, 'png');
+    assert.equal(metadata.width, 1);
+    assert.equal(metadata.height, 1);
+    console.log('MCP initialize/tools and sharp resize OK');
+} finally {
+    await client.close();
+}
+JS"#,
+    );
+    assert!(out.contains("MCP initialize/tools and sharp resize OK"));
 }
 
 // ═══════════════════════════════════════════════════════════
