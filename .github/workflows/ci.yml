@@ -45,7 +45,7 @@ jobs:
       - name: Unit Tests
         run: |
           cargo test --workspace -j 2 -- --skip e2e >/tmp/test.log 2>&1 || {
-            tail -n 120 /tmp/test.log
+            tail -n 40 /tmp/test.log
             sleep 2
             exit 1
           }
