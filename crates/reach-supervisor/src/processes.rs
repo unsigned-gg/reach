@@ -818,7 +818,19 @@ mod tests {
     fn two_screens_produce_two_stacks_on_distinct_ports() {
         let sup = Supervisor::new(99, 1280, 720).with_screens(2);
         let t = sup.process_table();
-        assert_eq!(t.len(), 8);
+        assert_eq!(t.len(), 10);
+        let screen_processes = t
+            .iter()
+            .filter(|p| {
+                ["xvfb-", "openbox-", "x11vnc-", "novnc-"]
+                    .iter()
+                    .any(|prefix| p.name.starts_with(prefix))
+            })
+            .count();
+        assert_eq!(screen_processes, 8);
+        for name in ["chrome", "reach-browserd"] {
+            assert_eq!(t.iter().filter(|p| p.name == name).count(), 1);
+        }
         let vnc: Vec<&ProcessSpec> = t.iter().filter(|p| p.name.starts_with("x11vnc")).collect();
         assert!(vnc[0].args.contains(&"5900".to_string()));
         assert!(vnc[1].args.contains(&"5901".to_string()));

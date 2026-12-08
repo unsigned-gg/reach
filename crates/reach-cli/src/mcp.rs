@@ -815,7 +815,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "method": { "type": "string", "description": "CDP method name (e.g. 'Runtime.evaluate')" },
                     "params": { "type": "object", "description": "CDP method parameters" },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -827,7 +828,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["expression"],
                 "properties": {
                     "expression": { "type": "string", "description": "JavaScript expression to evaluate" },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -840,7 +842,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -852,7 +855,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["text"],
                 "properties": {
                     "text": { "type": "string" },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -864,7 +868,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["key"],
                 "properties": {
                     "key": { "type": "string" },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -879,7 +884,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "url": { "type": "string" },
                     "proxy": SCRAPE_PROXY_SCHEMA.clone(),
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -899,7 +905,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "escalate": { "type": "boolean", "default": true },
                     "stealth": { "type": "string",
                         "description": "Built-in profile id (windows-chrome-128, mac-chrome-128, linux-chrome-128)" },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -918,7 +925,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "navigate": { "type": "boolean", "default": true,
                         "description": "Navigate to `url` first; set false if the \
                             page is already loaded in the sandbox." },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -934,7 +942,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "url": { "type": "string" },
                     "selector": { "type": "string" },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -982,7 +991,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "stealth": { "type": "string",
                         "description": "Built-in profile id; applied before navigation" },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -1001,7 +1011,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "profile": { "type": "string",
                         "enum": ["windows-chrome-128", "mac-chrome-128", "linux-chrome-128"] },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -1020,7 +1031,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "query": { "type": "string" },
                     "engine": { "type": "string", "enum": ["ddg"], "default": "ddg" },
                     "max_results": { "type": "integer", "default": 10, "minimum": 1, "maximum": 50 },
-                    "proxy": SCRAPE_PROXY_SCHEMA.clone()
+                    "proxy": SCRAPE_PROXY_SCHEMA.clone(),
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
