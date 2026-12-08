@@ -1072,7 +1072,11 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_state(auth_token: Option<&str>) -> Arc<AppState> {
-        let docker = DockerClient::new(None).unwrap();
+        // Use a removed local path so backend requests fail immediately offline.
+        let path = std::env::temp_dir().join(format!("reach-test-docker-{}", uuid::Uuid::new_v4()));
+        std::fs::File::create_new(&path).unwrap();
+        let docker = DockerClient::new(Some(path.to_str().unwrap())).unwrap();
+        std::fs::remove_file(path).unwrap();
         let agent = AgentState::new(2);
         let profile_broker = Arc::new(reach_cli::profile::ProfileBroker::new(
             std::path::PathBuf::from("/tmp/reach-test-profiles"),

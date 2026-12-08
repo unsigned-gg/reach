@@ -657,6 +657,16 @@ async fn py(ctx: &ToolContext<'_>, target: &str, screen: u32, script: &str) -> T
 mod tests {
     use super::*;
 
+    fn offline_docker_client() -> DockerClient {
+        // Bollard checks the local path at construction; remove it before use so
+        // any backend request fails immediately without a daemon or TCP timeout.
+        let path = std::env::temp_dir().join(format!("reach-test-docker-{}", uuid::Uuid::new_v4()));
+        std::fs::File::create_new(&path).unwrap();
+        let docker = DockerClient::new(Some(path.to_str().unwrap())).unwrap();
+        std::fs::remove_file(path).unwrap();
+        docker
+    }
+
     #[test]
     fn screen_for_and_display_for() {
         assert_eq!(screen_for(&serde_json::json!({})), 0);
@@ -762,7 +772,7 @@ mod tests {
 
     #[tokio::test]
     async fn key_combo_rejects_unsafe_characters() {
-        let docker = DockerClient::new(None).unwrap();
+        let docker = offline_docker_client();
         let ctx = ToolContext {
             docker: &docker,
             public_host: "localhost".into(),
@@ -791,7 +801,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_dispatch_acquires_and_releases_profile_lease_with_holder_info() {
-        let docker = DockerClient::new(None).unwrap();
+        let docker = offline_docker_client();
         let broker = crate::profile::ProfileBroker::new(std::path::PathBuf::from(
             "/tmp/reach-test-profile-dispatch",
         ));
