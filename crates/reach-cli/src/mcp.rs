@@ -68,6 +68,7 @@ impl JsonRpcResponse {
 // ═══════════════════════════════════════════════════════════
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct McpInitializeResult {
     pub protocol_version: String,
     pub capabilities: ServerCapabilities,
@@ -75,16 +76,19 @@ pub struct McpInitializeResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServerCapabilities {
     pub tools: ToolCapabilities,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ToolCapabilities {
     pub list_changed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServerInfo {
     pub name: String,
     pub version: String,
@@ -167,6 +171,8 @@ pub enum ToolCall {
     StealthApply(StealthApplyParams),
     #[serde(rename = "scrape_search")]
     ScrapeSearch(ScrapeSearchParams),
+    #[serde(rename = "live_view")]
+    LiveView(LiveViewParams),
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -179,6 +185,8 @@ pub struct ScreenshotParams {
     pub sandbox: Option<String>,
     #[serde(default = "default_format")]
     pub format: ImageFormat,
+    #[serde(default)]
+    pub screen: u32,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
@@ -201,6 +209,8 @@ pub struct ClickParams {
     pub button: MouseButton,
     #[serde(default)]
     pub sandbox: Option<String>,
+    #[serde(default)]
+    pub screen: u32,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
@@ -217,6 +227,8 @@ pub struct TypeParams {
     pub text: String,
     #[serde(default)]
     pub sandbox: Option<String>,
+    #[serde(default)]
+    pub screen: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,6 +236,8 @@ pub struct KeyParams {
     pub combo: String,
     #[serde(default)]
     pub sandbox: Option<String>,
+    #[serde(default)]
+    pub screen: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,6 +247,8 @@ pub struct BrowseParams {
     pub headed: bool,
     #[serde(default)]
     pub sandbox: Option<String>,
+    #[serde(default)]
+    pub screen: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,6 +261,8 @@ pub struct ScrapeParams {
     pub stealth: bool,
     #[serde(default)]
     pub sandbox: Option<String>,
+    #[serde(default)]
+    pub screen: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -265,6 +283,8 @@ pub struct PlaywrightEvalParams {
     pub script: String,
     #[serde(default)]
     pub sandbox: Option<String>,
+    #[serde(default)]
+    pub screen: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -276,6 +296,8 @@ pub struct ExecParams {
     pub timeout: u32,
     #[serde(default)]
     pub sandbox: Option<String>,
+    #[serde(default)]
+    pub screen: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -291,6 +313,8 @@ pub struct PageTextParams {
     pub use_profile: Option<String>,
     #[serde(default)]
     pub sandbox: Option<String>,
+    #[serde(default)]
+    pub screen: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,6 +330,20 @@ pub struct AuthHandoffParams {
     pub use_profile: Option<String>,
     #[serde(default)]
     pub sandbox: Option<String>,
+    #[serde(default)]
+    pub screen: u32,
+    #[serde(default)]
+    pub storage_state: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LiveViewParams {
+    #[serde(default)]
+    pub sandbox: Option<String>,
+    #[serde(default)]
+    pub screen: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -589,7 +627,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "sandbox": { "type": "string", "description": "Sandbox name" },
-                    "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png" }
+                    "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -603,7 +642,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
                     "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -615,7 +655,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["text"],
                 "properties": {
                     "text": { "type": "string" },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -627,7 +668,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["combo"],
                 "properties": {
                     "combo": { "type": "string" },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -640,7 +682,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "url": { "type": "string" },
                     "headed": { "type": "boolean", "default": true },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -655,7 +698,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "selector": { "type": "string", "description": "CSS selector" },
                     "extract": { "type": "string", "enum": ["text", "html"], "default": "text" },
                     "stealth": { "type": "boolean", "default": true },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -667,7 +711,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["script"],
                 "properties": {
                     "script": { "type": "string", "description": "Python script using playwright sync_api" },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -681,7 +726,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "command": { "type": "string" },
                     "cwd": { "type": "string" },
                     "timeout": { "type": "integer", "default": 30 },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -713,7 +759,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                         "type": "string",
                         "description": "Persistent Chrome profile name (see `reach create --persist-profile`)"
                     },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -746,7 +793,16 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                         "type": "string",
                         "description": "Persistent Chrome profile name (see `reach create --persist-profile`)"
                     },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 },
+                    "storage_state": {
+                        "type": "string",
+                        "description": "Exported storage state (cookies/local storage) JSON"
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Reason for auth handoff or escalation"
+                    }
                 }
             }),
         },
@@ -759,7 +815,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "method": { "type": "string", "description": "CDP method name (e.g. 'Runtime.evaluate')" },
                     "params": { "type": "object", "description": "CDP method parameters" },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -771,7 +828,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["expression"],
                 "properties": {
                     "expression": { "type": "string", "description": "JavaScript expression to evaluate" },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -784,7 +842,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -796,7 +855,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["text"],
                 "properties": {
                     "text": { "type": "string" },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -808,7 +868,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["key"],
                 "properties": {
                     "key": { "type": "string" },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -823,7 +884,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "url": { "type": "string" },
                     "proxy": SCRAPE_PROXY_SCHEMA.clone(),
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -843,7 +905,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "escalate": { "type": "boolean", "default": true },
                     "stealth": { "type": "string",
                         "description": "Built-in profile id (windows-chrome-128, mac-chrome-128, linux-chrome-128)" },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -862,7 +925,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "navigate": { "type": "boolean", "default": true,
                         "description": "Navigate to `url` first; set false if the \
                             page is already loaded in the sandbox." },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -878,7 +942,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "url": { "type": "string" },
                     "selector": { "type": "string" },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -926,7 +991,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "stealth": { "type": "string",
                         "description": "Built-in profile id; applied before navigation" },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -945,7 +1011,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "profile": { "type": "string",
                         "enum": ["windows-chrome-128", "mac-chrome-128", "linux-chrome-128"] },
-                    "sandbox": { "type": "string" }
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },
@@ -964,7 +1031,21 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "query": { "type": "string" },
                     "engine": { "type": "string", "enum": ["ddg"], "default": "ddg" },
                     "max_results": { "type": "integer", "default": 10, "minimum": 1, "maximum": 50 },
-                    "proxy": SCRAPE_PROXY_SCHEMA.clone()
+                    "proxy": SCRAPE_PROXY_SCHEMA.clone(),
+                    "screen": { "type": "integer", "default": 0 }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "live_view".into(),
+            description: "Return the noVNC URL where a human can watch (and take over) this \
+                          sandbox's screen. Call once per task and share the URL with the user."
+                .into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "sandbox": { "type": "string" },
+                    "screen": { "type": "integer", "default": 0 }
                 }
             }),
         },

@@ -12,13 +12,21 @@ use tokio::time;
 
 #[derive(Debug, Clone)]
 pub struct ProcessSpec {
-    pub name: &'static str,
+    pub name: String,
     pub command: &'static str,
     pub args: Vec<String>,
     pub env: Vec<(&'static str, String)>,
     pub restart: RestartPolicy,
-    pub depends_on: Vec<&'static str>,
+    pub depends_on: Vec<String>,
     pub ready_check: ReadyCheck,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScreenInfo {
+    pub id: u32,
+    pub display: String,
+    pub vnc_port: u16,
+    pub novnc_port: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -143,22 +151,63 @@ pub struct Supervisor {
     display: u32,
     width: u32,
     height: u32,
+    screens: u32,
+    vnc_password: Option<String>,
 }
 
 impl Default for Supervisor {
     fn default() -> Self {
-        Self::new()
+        Self::new(99, 1280, 720)
     }
 }
 
 impl Supervisor {
-    pub fn new() -> Self {
+    pub fn new(display: u32, width: u32, height: u32) -> Self {
         Self {
             processes: Vec::new(),
-            display: 99,
-            width: 1280,
-            height: 720,
+            display,
+            width,
+            height,
+            screens: 1,
+            vnc_password: None,
         }
+    }
+
+    pub fn with_screens(mut self, screens: u32) -> Self {
+        self.screens = screens.max(1);
+        self
+    }
+
+    pub fn display(&self) -> u32 {
+        self.display
+    }
+
+    pub fn screens(&self) -> Vec<ScreenInfo> {
+        (0..self.screens)
+            .map(|i| ScreenInfo {
+                id: i,
+                display: format!(":{}", self.display + i),
+                vnc_port: 5900 + i as u16,
+                novnc_port: 6080 + i as u16,
+            })
+            .collect()
+    }
+
+    /// Set (or clear) the VNC password. When set, `x11vnc` runs with
+    /// `-passwd <pw>` instead of `-nopw`.
+    ///
+    /// Note: `x11vnc` is passed the password on its command line, so in
+    /// principle another process could catch it via `execve` tracing or a
+    /// race right at spawn time — `x11vnc` itself scrubs `-passwd <pw>`
+    /// from its own argv immediately after startup (confirmed: it does not
+    /// appear in `ps`/`/proc/<pid>/cmdline` once running), so this is not
+    /// the plaintext-in-`ps`-forever exposure it would be for most CLI
+    /// tools. Acceptable for phase 2 — the container itself is the trust
+    /// boundary — but not a substitute for `-rfbauth` if that boundary
+    /// ever moves.
+    pub fn with_vnc_password(mut self, vnc_password: Option<String>) -> Self {
+        self.vnc_password = vnc_password;
+        self
     }
 
     pub fn from_env() -> Self {
@@ -174,29 +223,36 @@ impl Supervisor {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(720);
+        let screens = std::env::var("REACH_SCREENS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+        let vnc_password = std::env::var("VNC_PASSWORD").ok().filter(|s| !s.is_empty());
 
-        Self {
-            processes: Vec::new(),
-            display,
-            width,
-            height,
-        }
+        Self::new(display, width, height)
+            .with_screens(screens)
+            .with_vnc_password(vnc_password)
     }
 
     /// Build the process table — defines what runs and in what order.
-    fn process_table(&self) -> Vec<ProcessSpec> {
-        let display = format!(":{}", self.display);
+    pub(crate) fn process_table(&self) -> Vec<ProcessSpec> {
         let resolution = format!("{}x{}x24", self.width, self.height);
+        let mut specs = Vec::with_capacity((self.screens * 4) as usize);
 
-        vec![
-            ProcessSpec {
-                name: "xvfb",
+        for i in 0..self.screens {
+            let display_num = self.display + i;
+            let display = format!(":{display_num}");
+            let vnc_port = 5900 + i as u16;
+            let novnc_port = 6080 + i as u16;
+
+            specs.push(ProcessSpec {
+                name: format!("xvfb-{i}"),
                 command: "Xvfb",
                 args: vec![
                     display.clone(),
                     "-screen".into(),
                     "0".into(),
-                    resolution,
+                    resolution.clone(),
                     "-nolisten".into(),
                     "tcp".into(),
                 ],
@@ -206,10 +262,11 @@ impl Supervisor {
                     backoff: Duration::from_secs(1),
                 },
                 depends_on: vec![],
-                ready_check: ReadyCheck::FileExists(format!("/tmp/.X11-unix/X{}", self.display)),
-            },
-            ProcessSpec {
-                name: "openbox",
+                ready_check: ReadyCheck::FileExists(format!("/tmp/.X11-unix/X{display_num}")),
+            });
+
+            specs.push(ProcessSpec {
+                name: format!("openbox-{i}"),
                 command: "openbox",
                 args: vec!["--sm-disable".into()],
                 env: vec![("DISPLAY", display.clone())],
@@ -217,59 +274,60 @@ impl Supervisor {
                     max_restarts: 5,
                     backoff: Duration::from_secs(1),
                 },
-                depends_on: vec!["xvfb"],
+                depends_on: vec![format!("xvfb-{i}")],
                 ready_check: ReadyCheck::Immediate,
-            },
-            ProcessSpec {
-                name: "x11vnc",
+            });
+
+            specs.push(ProcessSpec {
+                name: format!("x11vnc-{i}"),
                 command: "x11vnc",
-                args: vec![
-                    "-display".into(),
-                    display.clone(),
-                    "-forever".into(),
-                    "-nopw".into(),
-                    "-rfbport".into(),
-                    "5900".into(),
-                    "-shared".into(),
-                ],
+                args: {
+                    let mut args = vec!["-display".to_string(), display.clone(), "-forever".into()];
+                    match &self.vnc_password {
+                        Some(pw) => args.extend(["-passwd".into(), pw.clone()]),
+                        None => args.push("-nopw".into()),
+                    }
+                    args.extend(["-rfbport".into(), vnc_port.to_string(), "-shared".into()]);
+                    args
+                },
                 env: vec![],
                 restart: RestartPolicy::Always {
                     max_restarts: 10,
                     backoff: Duration::from_millis(500),
                 },
-                depends_on: vec!["xvfb"],
-                ready_check: ReadyCheck::TcpPort(5900),
-            },
-            ProcessSpec {
-                name: "novnc",
+                depends_on: vec![format!("xvfb-{i}")],
+                ready_check: ReadyCheck::TcpPort(vnc_port),
+            });
+
+            specs.push(ProcessSpec {
+                name: format!("novnc-{i}"),
                 command: "websockify",
                 args: vec![
                     "--web".into(),
                     "/opt/noVNC".into(),
-                    "6080".into(),
-                    "localhost:5900".into(),
+                    novnc_port.to_string(),
+                    format!("localhost:{vnc_port}"),
                 ],
                 env: vec![],
                 restart: RestartPolicy::Always {
                     max_restarts: 5,
                     backoff: Duration::from_secs(1),
                 },
-                depends_on: vec!["x11vnc"],
-                ready_check: ReadyCheck::TcpPort(6080),
-            },
-            ProcessSpec {
-                name: "chrome",
+                depends_on: vec![format!("x11vnc-{i}")],
+                ready_check: ReadyCheck::TcpPort(novnc_port),
+            });
+        }
+
+        if self.screens > 0 {
+            let primary_display = format!(":{}", self.display);
+            specs.push(ProcessSpec {
+                name: "chrome".into(),
                 command: "google-chrome",
                 args: vec![
                     "--remote-debugging-port=9222".into(),
                     "--remote-debugging-address=127.0.0.1".into(),
                     "--no-sandbox".into(),
                     "--disable-dev-shm-usage".into(),
-                    // Enable software-rendered WebGL via SwiftShader. Without
-                    // a working WebGL context the sandbox itself looks like a
-                    // bot regardless of what stealth shims claim about
-                    // VENDOR/RENDERER strings. `--enable-unsafe-swiftshader`
-                    // is required from Chrome 120+ to opt into the fallback.
                     "--use-gl=angle".into(),
                     "--use-angle=swiftshader".into(),
                     "--enable-unsafe-swiftshader".into(),
@@ -278,16 +336,16 @@ impl Supervisor {
                     format!("--window-size={},{}", self.width, self.height),
                     "about:blank".into(),
                 ],
-                env: vec![("DISPLAY", display.clone())],
+                env: vec![("DISPLAY", primary_display)],
                 restart: RestartPolicy::Always {
                     max_restarts: 10,
                     backoff: Duration::from_millis(500),
                 },
-                depends_on: vec!["xvfb"],
+                depends_on: vec!["xvfb-0".into()],
                 ready_check: ReadyCheck::TcpPort(9222),
-            },
-            ProcessSpec {
-                name: "reach-browserd",
+            });
+            specs.push(ProcessSpec {
+                name: "reach-browserd".into(),
                 command: "reach-browserd",
                 args: vec![],
                 env: vec![],
@@ -295,14 +353,17 @@ impl Supervisor {
                     max_restarts: 10,
                     backoff: Duration::from_millis(500),
                 },
-                depends_on: vec!["chrome"],
+                depends_on: vec!["chrome".into()],
                 ready_check: ReadyCheck::Immediate,
-            },
-        ]
+            });
+        }
+
+        specs
     }
 
     /// Start all processes in dependency order.
     pub async fn start_all(&mut self) -> Result<()> {
+        let _ = inject_novnc_banner(std::path::Path::new("/opt/noVNC/vnc.html"));
         let specs = self.process_table();
         for spec in specs {
             self.spawn_process(spec).await?;
@@ -336,7 +397,12 @@ impl Supervisor {
         // Wait for ready check
         self.wait_ready(&spec.ready_check).await?;
 
-        tracing::info!(name = spec.name, pid, "process ready");
+        tracing::info!(name = %spec.name, pid, "process ready");
+
+        if spec.name.starts_with("xvfb-") {
+            let display = spec.args.first().cloned().unwrap_or_else(|| ":99".into());
+            set_root_background(&display).await;
+        }
 
         // Transition to Running
         self.processes[idx] = ManagedProcess {
@@ -381,20 +447,20 @@ impl Supervisor {
     pub async fn stop_all(&mut self) -> Result<()> {
         for proc in self.processes.iter_mut().rev() {
             if let ProcessState::Running { child, pid, .. } = &mut proc.state {
-                tracing::info!(name = proc.spec.name, pid, "sending SIGTERM");
+                tracing::info!(name = %proc.spec.name, pid, "sending SIGTERM");
                 let nix_pid = Pid::from_raw(*pid as i32);
                 let _ = nix::sys::signal::kill(nix_pid, Signal::SIGTERM);
 
                 match time::timeout(Duration::from_secs(5), child.wait()).await {
                     Ok(Ok(status)) => {
                         tracing::info!(
-                            name = proc.spec.name,
+                            name = %proc.spec.name,
                             code = ?status.code(),
                             "exited cleanly"
                         );
                     }
                     _ => {
-                        tracing::warn!(name = proc.spec.name, "SIGKILL after timeout");
+                        tracing::warn!(name = %proc.spec.name, "SIGKILL after timeout");
                         let _ = child.kill().await;
                     }
                 }
@@ -410,11 +476,11 @@ impl Supervisor {
         let mut restarted = 0;
 
         // Snapshot which processes are running before mutable iteration
-        let running_names: Vec<&'static str> = self
+        let running_names: Vec<String> = self
             .processes
             .iter()
             .filter(|p| p.state.is_running())
-            .map(|p| p.spec.name)
+            .map(|p| p.spec.name.clone())
             .collect();
 
         for proc in &mut self.processes {
@@ -431,7 +497,7 @@ impl Supervisor {
                         let count = *restart_count;
 
                         tracing::warn!(
-                            name = proc.spec.name,
+                            name = %proc.spec.name,
                             exit_code = ?code,
                             restart_count = count,
                             "process exited unexpectedly"
@@ -445,7 +511,7 @@ impl Supervisor {
                             } => {
                                 if count >= *max_restarts {
                                     tracing::error!(
-                                        name = proc.spec.name,
+                                        name = %proc.spec.name,
                                         "max restarts ({max_restarts}) exceeded"
                                     );
                                     proc.state = ProcessState::Failed {
@@ -470,7 +536,7 @@ impl Supervisor {
 
                                 if !deps_ok {
                                     tracing::warn!(
-                                        name = proc.spec.name,
+                                        name = %proc.spec.name,
                                         "dependency not running, marking failed"
                                     );
                                     proc.state = ProcessState::Failed {
@@ -483,7 +549,7 @@ impl Supervisor {
 
                                 // Restart
                                 tracing::info!(
-                                    name = proc.spec.name,
+                                    name = %proc.spec.name,
                                     attempt = count + 1,
                                     "restarting process"
                                 );
@@ -503,6 +569,15 @@ impl Supervisor {
                                             started_at: std::time::Instant::now(),
                                             restart_count: count + 1,
                                         };
+                                        if proc.spec.name.starts_with("xvfb-") {
+                                            let display = proc
+                                                .spec
+                                                .args
+                                                .first()
+                                                .cloned()
+                                                .unwrap_or_else(|| ":99".into());
+                                            set_root_background(&display).await;
+                                        }
                                         restarted += 1;
                                     }
                                     Err(e) => {
@@ -518,7 +593,7 @@ impl Supervisor {
                     }
                     Ok(None) => {} // still running
                     Err(e) => {
-                        tracing::error!(name = proc.spec.name, error = %e, "failed to check process");
+                        tracing::error!(name = %proc.spec.name, error = %e, "failed to check process");
                     }
                 }
             }
@@ -532,7 +607,7 @@ impl Supervisor {
         self.processes
             .iter()
             .map(|p| ProcessHealth {
-                name: p.spec.name.to_string(),
+                name: p.spec.name.clone(),
                 status: match &p.state {
                     ProcessState::Running { .. } => ProcessStatus::Running,
                     ProcessState::Starting => ProcessStatus::Starting,
@@ -554,10 +629,84 @@ impl Supervisor {
     }
 }
 
+/// Set root window background color so noVNC never shows pitch black.
+pub async fn set_root_background(disp: &str) {
+    let color = std::env::var("REACH_BG_COLOR").unwrap_or_else(|_| "#1e1e2e".to_string());
+
+    // 1. Try xsetroot
+    if let Ok(mut child) = Command::new("xsetroot")
+        .args(["-display", disp, "-solid", &color])
+        .spawn()
+        && let Ok(status) = child.wait().await
+        && status.success()
+    {
+        tracing::info!(disp, %color, "root window background set via xsetroot");
+        return;
+    }
+
+    // 2. Try reach-wallpaper script
+    if let Ok(mut child) = Command::new("reach-wallpaper")
+        .args([disp])
+        .env("REACH_BG_COLOR", &color)
+        .spawn()
+        && let Ok(status) = child.wait().await
+        && status.success()
+    {
+        tracing::info!(disp, %color, "root window background set via reach-wallpaper");
+        return;
+    }
+
+    // 3. Fallback to python ctypes using libX11.so.6
+    let py_script = r#"
+import ctypes, sys
+class XColor(ctypes.Structure):
+    _fields_ = [("pixel", ctypes.c_ulong), ("red", ctypes.c_ushort), ("green", ctypes.c_ushort), ("blue", ctypes.c_ushort), ("flags", ctypes.c_byte), ("pad", ctypes.c_byte)]
+try:
+    x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XDefaultScreen.restype = ctypes.c_int
+    x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
+    x11.XDefaultColormap.restype = ctypes.c_ulong
+    x11.XDefaultColormap.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XAllocNamedColor.restype = ctypes.c_int
+    x11.XAllocNamedColor.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_char_p, ctypes.POINTER(XColor), ctypes.POINTER(XColor)]
+    x11.XSetWindowBackground.restype = ctypes.c_int
+    x11.XSetWindowBackground.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+    x11.XClearWindow.restype = ctypes.c_int
+    x11.XClearWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x11.XFlush.restype = ctypes.c_int
+    x11.XFlush.argtypes = [ctypes.c_void_p]
+    x11.XCloseDisplay.restype = ctypes.c_int
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+    display = sys.argv[1].encode()
+    color = sys.argv[2].encode()
+    dpy = x11.XOpenDisplay(display)
+    if dpy:
+        screen = x11.XDefaultScreen(dpy)
+        cmap = x11.XDefaultColormap(dpy, screen)
+        root = x11.XDefaultRootWindow(dpy)
+        exact, closest = XColor(), XColor()
+        if x11.XAllocNamedColor(dpy, cmap, color, ctypes.byref(exact), ctypes.byref(closest)):
+            x11.XSetWindowBackground(dpy, root, exact.pixel)
+            x11.XClearWindow(dpy, root)
+            x11.XFlush(dpy)
+            x11.XCloseDisplay(dpy)
+except Exception:
+    pass
+"#;
+    let _ = Command::new("python3")
+        .args(["-c", py_script, disp, &color])
+        .status()
+        .await;
+}
+
 /// Remove stale X11 lock files that prevent Xvfb from starting.
 pub fn clean_x11_locks() -> Result<()> {
-    {
-        let display = 99;
+    for display in 99..116 {
         let lock = format!("/tmp/.X{display}-lock");
         let path = Path::new(&lock);
         if path.exists() {
@@ -566,4 +715,161 @@ pub fn clean_x11_locks() -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub const NOVNC_BANNER_SNIPPET: &str = r##"<script id="reach-banner-injected">
+(function() {
+  if (document.getElementById("reach-takeover-banner")) return;
+  const s = document.createElement("style");
+  s.textContent = "#reach-takeover-banner{position:fixed;top:0;left:0;right:0;z-index:999999;background:rgba(24,24,37,0.95);backdrop-filter:blur(8px);color:#cdd6f4;border-bottom:2px solid #fab387;padding:10px 24px;display:none;justify-content:space-between;align-items:center;font-family:system-ui,sans-serif;box-shadow:0 4px 20px rgba(0,0,0,0.5)}.reach-banner-content{display:flex;align-items:center;gap:12px;font-size:14px;font-weight:500}.reach-pulse-dot{width:10px;height:10px;border-radius:50%;background:#fab387;box-shadow:0 0 10px #fab387;display:inline-block;animation:reach-pulse 1.5s infinite}@keyframes reach-pulse{0%,100%{transform:scale(0.95);opacity:0.8}50%{transform:scale(1.2);opacity:1}}#reach-takeover-reason{font-weight:700;color:#fab387}.reach-handback-btn{background:#89b4fa;color:#11111b;border:none;outline:none;font-weight:600;font-size:13px;padding:8px 18px;border-radius:8px;cursor:pointer;transition:all 0.2s ease}.reach-handback-btn:hover:not(:disabled){background:#b4befe}.reach-handback-btn:disabled{opacity:0.7;cursor:not-allowed}";
+  document.head.appendChild(s);
+  const b = document.createElement("div");
+  b.id = "reach-takeover-banner";
+  b.innerHTML = '<div class="reach-banner-content"><span class="reach-pulse-dot"></span><span class="reach-banner-msg">Agent is waiting: <span id="reach-takeover-reason">takeover requested</span></span></div><button id="reach-handback-btn" class="reach-handback-btn" type="button">Hand Back to Agent</button>';
+  document.body.appendChild(b);
+  const p = new URLSearchParams(window.location.search);
+  let id = p.has("screen") ? parseInt(p.get("screen"), 10) : (parseInt(window.location.port, 10) >= 6080 ? parseInt(window.location.port, 10) - 6080 : 0);
+  const api = p.get("api") ? p.get("api").replace(/\/$/, "") : window.location.protocol + "//" + window.location.hostname + ":4200";
+  const r = document.getElementById("reach-takeover-reason");
+  const btn = document.getElementById("reach-handback-btn");
+  if (p.get("reason")) { r.textContent = p.get("reason"); b.style.display = "flex"; }
+  async function poll() {
+    try {
+      const res = await fetch(api + "/agent/screens", { cache: "no-store" });
+      if (!res.ok) return;
+      const list = await res.json();
+      const cur = list.find(s => s.id === id);
+      if (cur && (cur.phase === "HandoffPending" || cur.phase === "HumanActive")) {
+        b.style.display = "flex";
+        if (cur.takeover_reason) r.textContent = cur.takeover_reason;
+        if (cur.phase === "HandoffPending") fetch(api + "/agent/screens/" + id + "/connected", { method: "POST" }).catch(() => {});
+      } else {
+        b.style.display = "none";
+      }
+    } catch (_) {}
+  }
+  setInterval(poll, 1500); poll();
+  btn.addEventListener("click", async () => {
+    btn.disabled = true; btn.textContent = "Handing back...";
+    try {
+      const res = await fetch(api + "/agent/screens/" + id + "/handback", { method: "POST" });
+      if (res.ok) {
+        btn.textContent = "Handed back \u{2713}";
+        r.textContent = "Control returned to agent";
+        setTimeout(() => { b.style.display = "none"; btn.disabled = false; btn.textContent = "Hand Back to Agent"; }, 1500);
+      } else { throw new Error("HTTP " + res.status); }
+    } catch (e) {
+      btn.disabled = false; btn.textContent = "Hand Back to Agent";
+      alert("Failed to hand back: " + e.message);
+    }
+  });
+})();
+</script>"##;
+
+pub fn inject_novnc_banner(vnc_html_path: &std::path::Path) -> std::io::Result<bool> {
+    if !vnc_html_path.exists() {
+        return Ok(false);
+    }
+    let content = std::fs::read_to_string(vnc_html_path)?;
+    if content.contains("reach-takeover-banner") || content.contains("reach-banner-injected") {
+        return Ok(false);
+    }
+    let new_content = if let Some(idx) = content.rfind("</body>") {
+        let mut s = content[..idx].to_string();
+        s.push_str(NOVNC_BANNER_SNIPPET);
+        s.push_str(&content[idx..]);
+        s
+    } else {
+        format!("{content}\n{NOVNC_BANNER_SNIPPET}")
+    };
+    std::fs::write(vnc_html_path, new_content)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x11vnc_uses_password_when_env_set() {
+        let sup = Supervisor::new(99, 1280, 720).with_vnc_password(Some("s3cret".into()));
+        let x = sup
+            .process_table()
+            .into_iter()
+            .find(|p| p.name == "x11vnc-0")
+            .unwrap();
+        assert!(x.args.windows(2).any(|w| w == ["-passwd", "s3cret"]));
+        assert!(!x.args.iter().any(|a| a == "-nopw"));
+    }
+
+    #[test]
+    fn x11vnc_uses_nopw_when_unset() {
+        let sup = Supervisor::new(99, 1280, 720);
+        let x = sup
+            .process_table()
+            .into_iter()
+            .find(|p| p.name == "x11vnc-0")
+            .unwrap();
+        assert!(x.args.iter().any(|a| a == "-nopw"));
+        assert!(!x.args.iter().any(|a| a == "-passwd"));
+    }
+
+    #[test]
+    fn two_screens_produce_two_stacks_on_distinct_ports() {
+        let sup = Supervisor::new(99, 1280, 720).with_screens(2);
+        let t = sup.process_table();
+        assert_eq!(t.len(), 10);
+        let screen_processes = t
+            .iter()
+            .filter(|p| {
+                ["xvfb-", "openbox-", "x11vnc-", "novnc-"]
+                    .iter()
+                    .any(|prefix| p.name.starts_with(prefix))
+            })
+            .count();
+        assert_eq!(screen_processes, 8);
+        for name in ["chrome", "reach-browserd"] {
+            assert_eq!(t.iter().filter(|p| p.name == name).count(), 1);
+        }
+        let vnc: Vec<&ProcessSpec> = t.iter().filter(|p| p.name.starts_with("x11vnc")).collect();
+        assert!(vnc[0].args.contains(&"5900".to_string()));
+        assert!(vnc[1].args.contains(&"5901".to_string()));
+        assert!(
+            t.iter()
+                .any(|p| p.name == "xvfb-1" && p.args.contains(&":100".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_inject_novnc_banner() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("reach-novnc-test-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let html_path = dir.join("vnc.html");
+
+        // Missing file returns false without error
+        assert!(!inject_novnc_banner(&html_path).unwrap());
+
+        // File with </body> tag gets script injected before </body>
+        std::fs::write(
+            &html_path,
+            "<html><head></head><body><h1>noVNC</h1></body></html>",
+        )
+        .unwrap();
+        assert!(inject_novnc_banner(&html_path).unwrap());
+
+        let injected = std::fs::read_to_string(&html_path).unwrap();
+        assert!(injected.contains("reach-takeover-banner"));
+        assert!(injected.contains("Hand Back to Agent"));
+        assert!(injected.contains("Agent is waiting:"));
+        assert!(injected.contains("/agent/screens/"));
+
+        // Idempotent: second injection does nothing
+        assert!(!inject_novnc_banner(&html_path).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

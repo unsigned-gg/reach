@@ -11,7 +11,6 @@ use std::process::Command;
 use std::sync::Once;
 use std::time::Duration;
 
-const IMAGE: &str = "reach:latest";
 const CONTAINER: &str = "reach-e2e";
 const HEALTH_URL: &str = "http://localhost:18400/health";
 const NOVNC_URL: &str = "http://localhost:16080";
@@ -21,20 +20,25 @@ static INIT: Once = Once::new();
 fn ensure_container() {
     INIT.call_once(|| {
         let _ = docker(&["rm", "-f", CONTAINER]);
-        let out = docker(&[
-            "run",
-            "-d",
-            "--name",
-            CONTAINER,
-            "--shm-size=2g",
-            "-p",
-            "15900:5900",
-            "-p",
-            "16080:6080",
-            "-p",
-            "18400:8400",
-            IMAGE,
-        ]);
+        let out = Command::new(env!("CARGO_BIN_EXE_reach"))
+            .args([
+                "create",
+                "--name",
+                CONTAINER,
+                "--workspace",
+                "/tmp/reach-e2e-ws",
+                "--vnc-port",
+                "15900",
+                "--novnc-port",
+                "16080",
+                "--health-port",
+                "18400",
+                "--memory",
+                "2560m",
+                "--no-wait",
+            ])
+            .output()
+            .expect("reach binary not found");
         assert!(out.status.success(), "start failed: {}", stderr(&out));
         assert!(
             wait_for_health(30),
@@ -99,6 +103,54 @@ fn sh_code(cmd: &str) -> i32 {
 }
 fn sleep_ms(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
+}
+
+/// Kills a spawned child on drop, even if a later assertion panics.
+struct ChildGuard(std::process::Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Kills a process matching `pattern` inside the container on drop (even if
+/// a later assertion panics), so backgrounded helper processes (servers
+/// started with `nohup ... & disown`) don't leak into later tests. Use the
+/// bracket-class idiom (e.g. `"[c]ookie.py"`) so the pkill invocation's own
+/// argv doesn't self-match.
+struct ContainerProcGuard(&'static str);
+impl Drop for ContainerProcGuard {
+    fn drop(&mut self) {
+        let _ = sh(&format!("pkill -f '{}' || true", self.0));
+    }
+}
+
+fn mcp_call(port: u16, name: &str, args: serde_json::Value) -> String {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": name, "arguments": args }
+    })
+    .to_string();
+    String::from_utf8_lossy(
+        &Command::new("curl")
+            .args([
+                "-s",
+                "-X",
+                "POST",
+                "-H",
+                "content-type: application/json",
+                "-d",
+                &body,
+                &format!("http://127.0.0.1:{port}/mcp"),
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .to_string()
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -282,7 +334,7 @@ fn t15_key_combo() {
 #[ignore]
 fn t16_chrome_version() {
     ensure_container();
-    assert!(sh_ok("google-chrome --version").contains("Google Chrome"));
+    assert!(sh_ok("reach-chrome --version").contains("Chrom"));
 }
 
 #[test]
@@ -292,7 +344,7 @@ fn t17_chrome_headed() {
     let _ = sh("pkill -f chrome");
     sleep_ms(500);
     sh_ok(
-        "DISPLAY=:99 google-chrome --no-sandbox --disable-gpu --no-first-run --window-size=1280,720 https://example.com &",
+        "DISPLAY=:99 reach-chrome --no-sandbox --disable-gpu --no-first-run --window-size=1280,720 https://example.com &",
     );
     sleep_ms(3000);
     sh_ok("DISPLAY=:99 scrot -z /tmp/e2e_chrome.png");
@@ -307,7 +359,7 @@ fn t17_chrome_headed() {
 #[ignore]
 fn t18_chrome_headless_dom() {
     ensure_container();
-    let html = String::from_utf8_lossy(&sh("timeout 15 google-chrome --headless --dump-dom --no-sandbox https://example.com 2>/dev/null").stdout).to_string();
+    let html = String::from_utf8_lossy(&sh("timeout 15 reach-chrome --headless --dump-dom --no-sandbox https://example.com 2>/dev/null").stdout).to_string();
     assert!(html.contains("Example Domain"));
 }
 
@@ -318,7 +370,7 @@ fn t19_chrome_click_navigates() {
     let _ = sh("pkill -f chrome");
     sleep_ms(500);
     sh_ok(
-        "DISPLAY=:99 google-chrome --no-sandbox --disable-gpu --no-first-run --window-size=1280,720 https://example.com &",
+        "DISPLAY=:99 reach-chrome --no-sandbox --disable-gpu --no-first-run --window-size=1280,720 https://example.com &",
     );
     sleep_ms(3000);
     sh_ok("DISPLAY=:99 xdotool mousemove 266 353 click 1");
@@ -505,7 +557,7 @@ fn t33_workflow_scrape_then_visual() {
     let _ = sh("pkill -f chrome");
     sleep_ms(500);
     sh_ok(
-        "DISPLAY=:99 google-chrome --no-sandbox --disable-gpu --no-first-run --window-size=1280,720 https://example.com &",
+        "DISPLAY=:99 reach-chrome --no-sandbox --disable-gpu --no-first-run --window-size=1280,720 https://example.com &",
     );
     sleep_ms(3000);
     sh_ok("DISPLAY=:99 scrot -z /tmp/e2e_wf1.png");
@@ -519,7 +571,7 @@ fn t34_workflow_type_url() {
     let _ = sh("pkill -f chrome");
     sleep_ms(500);
     sh_ok(
-        "DISPLAY=:99 google-chrome --no-sandbox --disable-gpu --no-first-run --window-size=1280,720 about:blank &",
+        "DISPLAY=:99 reach-chrome --no-sandbox --disable-gpu --no-first-run --window-size=1280,720 about:blank &",
     );
     sleep_ms(2000);
     sh_ok("DISPLAY=:99 xdotool key ctrl+l");
@@ -539,9 +591,17 @@ fn t35_workflow_headed_and_headless_coexist() {
     let _ = sh("pkill -f chrome");
     sleep_ms(500);
     sh_ok(
-        "DISPLAY=:99 google-chrome --no-sandbox --disable-gpu --no-first-run --window-size=1280,720 https://example.com &",
+        "DISPLAY=:99 reach-chrome --no-sandbox --disable-gpu --no-first-run --window-size=1280,720 https://example.com &",
     );
-    sleep_ms(1000);
+    sleep_ms(3000);
+    // Prove the headed browser actually rendered a window, not just that
+    // the backgrounded launch command returned (which it always does).
+    sh_ok("DISPLAY=:99 scrot -z /tmp/e2e_wf35.png");
+    let bytes: u64 = sh_ok("stat -c %s /tmp/e2e_wf35.png").parse().unwrap();
+    assert!(
+        bytes > 10_000,
+        "headed screenshot too small ({bytes}b), reach-chrome didn't render"
+    );
     // Headless playwright while headed chrome is running
     let h1 = sh_ok(
         "python3 << 'PY'\nfrom playwright.sync_api import sync_playwright\nwith sync_playwright() as p:\n  b=p.chromium.launch(headless=True)\n  pg=b.new_page(); pg.goto('https://example.com')\n  print(pg.title()); b.close()\nPY",
@@ -700,6 +760,406 @@ fn t39_auth_handoff_returns_vnc_url() {
     );
     let url = parsed["url"].as_str().unwrap_or_default();
     assert!(url.contains("example.com"), "unexpected url: {url}");
+}
+
+// ═══════════════════════════════════════════════════════════
+// 90. MULTI-ARCH BROWSER WRAPPER
+// ═══════════════════════════════════════════════════════════
+
+#[test]
+#[ignore]
+fn t90_reach_chrome_resolves() {
+    ensure_container();
+    let out = sh_ok("reach-chrome --version");
+    assert!(
+        out.contains("Chrom"),
+        "reach-chrome should report a Chrome/Chromium version, got: {out}"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════
+// 91. LIVE VIEW / PUBLIC HOST
+// ═══════════════════════════════════════════════════════════
+
+#[test]
+#[ignore]
+fn t91_live_view_uses_public_host() {
+    ensure_container();
+    let child = Command::new(env!("CARGO_BIN_EXE_reach"))
+        .args([
+            "serve",
+            "--port",
+            "14200",
+            "--sandbox",
+            CONTAINER,
+            "--public-host",
+            "100.64.0.9",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("failed to spawn reach serve");
+    let _guard = ChildGuard(child);
+    sleep_ms(1000);
+
+    let text = mcp_call(14200, "live_view", serde_json::json!({}));
+    assert!(
+        text.contains("http://100.64.0.9:16080/vnc.html"),
+        "got {text}"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════
+// 92. WORKSPACE MOUNT + SHARED BROWSER PROFILE
+// ═══════════════════════════════════════════════════════════
+
+#[test]
+#[ignore]
+fn t92_workspace_is_mounted() {
+    ensure_container();
+    sh_ok("echo hello > /workspace/probe.txt");
+    assert_eq!(
+        std::fs::read_to_string("/tmp/reach-e2e-ws/probe.txt")
+            .unwrap()
+            .trim(),
+        "hello"
+    );
+}
+
+#[test]
+#[ignore]
+fn t93_browse_and_page_text_share_profile() {
+    ensure_container();
+    let _ = sh("pkill -f chrome");
+    sleep_ms(500);
+
+    // Serve a page that sets a cookie, then echoes back whatever cookie
+    // the client sent on the request. Uses Max-Age (not a bare session
+    // cookie) so Chromium reliably flushes it to the profile's SQLite
+    // Cookies db before we kill the process and reload it in Playwright;
+    // a session cookie's persist-to-disk timing is unreliable across an
+    // abrupt process kill and makes this test flaky.
+    let cookie_server = r#"
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        c = self.headers.get('Cookie', '')
+        self.send_response(200)
+        self.send_header('Set-Cookie', 'reach=yes; Path=/; Max-Age=86400')
+        self.send_header('Content-Type', 'text/html')
+        self.end_headers()
+        self.wfile.write(('<body>cookie=[%s]</body>' % c).encode())
+HTTPServer(('127.0.0.1', 8765), H).serve_forever()
+"#;
+    {
+        use std::io::Write;
+        let mut tmp = std::env::temp_dir();
+        tmp.push("reach_e2e_cookie_server.py");
+        std::fs::File::create(&tmp)
+            .unwrap()
+            .write_all(cookie_server.as_bytes())
+            .unwrap();
+        let cp = docker(&[
+            "cp",
+            &tmp.to_string_lossy(),
+            &format!("{CONTAINER}:/tmp/cookie.py"),
+        ]);
+        assert!(cp.status.success(), "docker cp failed: {}", stderr(&cp));
+        let _ = std::fs::remove_file(&tmp);
+    }
+    // Clear any stale server from a previous aborted run before claiming
+    // the port, and guarantee this one is gone by the time the test exits
+    // (pass or panic) so it doesn't linger for later tests.
+    let _ = sh("pkill -f '[c]ookie.py' || true");
+    sh_ok("nohup python3 /tmp/cookie.py >/dev/null 2>&1 & disown");
+    let _guard = ContainerProcGuard("[c]ookie.py");
+    sleep_ms(500);
+
+    let profile = "/home/sandbox/.config/google-chrome-profiles/default";
+
+    // Headed browse (default profile, no `use_profile`) sets the cookie.
+    sh_ok(&reach_cli::tools::browse_command(
+        "http://127.0.0.1:8765/",
+        profile,
+    ));
+
+    // Chromium's SQLite cookie store batches writes and only commits them
+    // to disk on a ~30s timer (confirmed empirically: killing the browser
+    // before that commit fires drops the pending write entirely, since
+    // it lives only in memory until then). So we must wait for the row to
+    // actually land on disk *while the browser is still alive*, and only
+    // then kill it — killing early loses the cookie, no amount of
+    // post-kill waiting recovers it.
+    let cookie_query = format!(
+        "python3 -c \"import sqlite3,sys; c=sqlite3.connect('{profile}/Default/Cookies'); \
+         sys.exit(0 if c.execute(\\\"select 1 from cookies where name='reach'\\\").fetchone() else 1)\""
+    );
+    let mut flushed = false;
+    for _ in 0..60 {
+        if sh_code(&cookie_query) == 0 {
+            flushed = true;
+            break;
+        }
+        sleep_ms(1000);
+    }
+    assert!(
+        flushed,
+        "cookie never flushed to the profile's SQLite store"
+    );
+
+    // Now close the browser so the profile directory unlocks.
+    // `[u]ser-data-dir=` (bracket trick) avoids pkill matching its own argv,
+    // which literally contains the pattern text and would otherwise
+    // self-terminate with SIGTERM before `|| true` can save the exit code.
+    sh_ok("pkill -f '[u]ser-data-dir=' || true");
+    sleep_ms(1000);
+    // Chromium can leave a stale SingletonLock behind after the kill;
+    // clear it so Playwright can open the same profile directory.
+    sh_ok(&format!("rm -f '{profile}/SingletonLock' || true"));
+
+    let payload = serde_json::json!({
+        "url": "http://127.0.0.1:8765/",
+        "user_data_dir": profile,
+        "timeout_ms": 15000,
+    });
+    let stdout = run_embedded_python(
+        "REACH_PAGE_TEXT_PAYLOAD",
+        &payload,
+        reach_cli::docker::PAGE_TEXT_SCRIPT,
+    );
+    let parsed = last_json(&stdout);
+    assert_eq!(parsed["status"], "ok", "page_text not ok: {stdout}");
+    let text = parsed["text"].as_str().unwrap_or_default();
+    assert!(text.contains("reach=yes"), "cookie not shared: {text}");
+}
+
+// ═══════════════════════════════════════════════════════════
+// 94. RECREATE (new container, same volumes)
+// ═══════════════════════════════════════════════════════════
+
+#[test]
+#[ignore]
+fn t94_recreate_keeps_workspace() {
+    ensure_container();
+    sh_ok("echo keep > /workspace/keep.txt");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_reach"))
+        .args(["recreate", CONTAINER])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(wait_for_health(30));
+    assert_eq!(sh_ok("cat /workspace/keep.txt"), "keep");
+}
+
+// ═══════════════════════════════════════════════════════════
+// 95. VNC PASSWORD (separate short-lived sandbox)
+// ═══════════════════════════════════════════════════════════
+
+/// Removes the second, password-protected sandbox on drop (pass or panic).
+struct SandboxGuard(&'static str);
+impl Drop for SandboxGuard {
+    fn drop(&mut self) {
+        let _ = docker(&["rm", "-f", self.0]);
+    }
+}
+
+#[test]
+#[ignore]
+fn t95_vnc_password_is_enforced() {
+    const PW_CONTAINER: &str = "reach-e2e-pw";
+    let _ = docker(&["rm", "-f", PW_CONTAINER]);
+    let _guard = SandboxGuard(PW_CONTAINER);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_reach"))
+        .args([
+            "create",
+            "--name",
+            PW_CONTAINER,
+            "--vnc-password",
+            "s3cret",
+            "--vnc-port",
+            "15901",
+            "--novnc-port",
+            "16081",
+            "--health-port",
+            "18401",
+            "--no-wait",
+        ])
+        .output()
+        .expect("reach binary not found");
+    assert!(out.status.success(), "start failed: {}", stderr(&out));
+
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    let mut healthy = false;
+    while std::time::Instant::now() < end {
+        if Command::new("curl")
+            .args(["-sf", "http://localhost:18401/health"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            healthy = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(
+        healthy,
+        "never healthy. logs:\n{}",
+        docker_out(&["logs", "--tail", "50", PW_CONTAINER])
+    );
+
+    // x11vnc scrubs `-passwd <value>` from its own argv immediately after
+    // startup (a security feature, confirmed by reading /proc/<pid>/cmdline
+    // directly: with a password set, `-passwd <pw>` is replaced by blank
+    // args; without one, `-nopw` stays visible). So `pgrep -af` can't
+    // observe `-passwd`, but it can still confirm `-nopw` is absent (the
+    // brief's second assertion still holds).
+    //
+    // x11vnc's own startup log would name the flags it received, but its
+    // stdout is fully block-buffered once redirected into `docker logs`
+    // (confirmed empirically: the buffer only flushes after several KB of
+    // banner text, not on a timer), so reading `docker logs` for that line
+    // is racy and was dropped in favor of a direct protocol check below.
+    let ps = docker_out(&["exec", PW_CONTAINER, "pgrep", "-af", "x11vnc"]);
+    assert!(!ps.contains("-nopw"), "did not expect -nopw in: {ps}");
+
+    // Deterministic proof VNC auth is enforced: read the RFB handshake's
+    // security-type list directly over TCP. x11vnc offers type 1 (None)
+    // with no password, and drops it in favor of type 2 (VNC Authentication)
+    // once `-passwd` is set — no full VNC client login needed to see this.
+    let types = rfb_security_types(15901);
+    assert!(
+        types.contains(&2),
+        "expected VNC Authentication (2) offered with password set, got {types:?}"
+    );
+    assert!(
+        !types.contains(&1),
+        "did not expect no-auth (1) offered with password set, got {types:?}"
+    );
+}
+
+/// Reads the RFB handshake's offered security types from a live VNC server:
+/// server version string -> echo it back -> 1-byte count -> that many
+/// 1-byte security type codes. Stops there; no full login is performed.
+fn rfb_security_types(port: u16) -> Vec<u8> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to VNC port");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    let mut version = [0u8; 12];
+    stream.read_exact(&mut version).expect("read RFB version");
+    stream.write_all(&version).expect("echo RFB version");
+
+    let mut count = [0u8; 1];
+    stream
+        .read_exact(&mut count)
+        .expect("read security type count");
+    let mut types = vec![0u8; count[0] as usize];
+    if !types.is_empty() {
+        stream.read_exact(&mut types).expect("read security types");
+    }
+    types
+}
+
+// ═══════════════════════════════════════════════════════════
+// 96. COOKIE SHARING ACROSS SCREENS VIA STORAGE_STATE
+// ═══════════════════════════════════════════════════════════
+
+#[test]
+#[ignore]
+fn t96_cookie_set_on_screen0_visible_on_screen1() {
+    ensure_container();
+    let _ = sh("pkill -f chrome");
+    sleep_ms(500);
+
+    // Setup local cookie server on 8766
+    let cookie_server = r#"
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        c = self.headers.get('Cookie', '')
+        self.send_response(200)
+        self.send_header('Set-Cookie', 'reach=yes; Path=/; Max-Age=86400')
+        self.send_header('Content-Type', 'text/html')
+        self.end_headers()
+        self.wfile.write(('<body>cookie=[%s]</body>' % c).encode())
+HTTPServer(('127.0.0.1', 8766), H).serve_forever()
+"#;
+    {
+        use std::io::Write;
+        let mut tmp = std::env::temp_dir();
+        tmp.push("reach_e2e_cookie_server_8766.py");
+        std::fs::File::create(&tmp)
+            .unwrap()
+            .write_all(cookie_server.as_bytes())
+            .unwrap();
+        let cp = docker(&[
+            "cp",
+            &tmp.to_string_lossy(),
+            &format!("{CONTAINER}:/tmp/cookie_8766.py"),
+        ]);
+        assert!(cp.status.success(), "docker cp failed: {}", stderr(&cp));
+        let _ = std::fs::remove_file(&tmp);
+    }
+    let _ = sh("pkill -f '[c]ookie_8766.py' || true");
+    sh_ok("nohup python3 /tmp/cookie_8766.py >/dev/null 2>&1 & disown");
+    let _guard = ContainerProcGuard("[c]ookie_8766.py");
+    sleep_ms(500);
+
+    // Clean any prior state file
+    sh_ok("rm -f /workspace/.reach/state.json");
+
+    // Authenticate on screen 0 via auth_handoff
+    let payload_auth = serde_json::json!({
+        "url": "http://127.0.0.1:8766/",
+        "wait_for_url_contains": "/",
+        "timeout_seconds": 15,
+        "user_data_dir": "/home/sandbox/.config/google-chrome-profiles/default",
+    });
+    let stdout_auth = run_embedded_python(
+        "REACH_AUTH_HANDOFF_PAYLOAD",
+        &payload_auth,
+        reach_cli::docker::AUTH_HANDOFF_SCRIPT,
+    );
+    let parsed_auth = last_json(&stdout_auth);
+    assert_eq!(
+        parsed_auth["status"], "authenticated",
+        "auth_handoff failed: {stdout_auth}"
+    );
+
+    // Verify /workspace/.reach/state.json exists
+    assert_eq!(
+        sh_code("test -f /workspace/.reach/state.json"),
+        0,
+        "state.json was not created"
+    );
+
+    // Now on screen 1, read using page_text with a fresh profile (default-screen1)
+    let payload_page = serde_json::json!({
+        "url": "http://127.0.0.1:8766/",
+        "user_data_dir": "/home/sandbox/.config/google-chrome-profiles/default-screen1",
+        "timeout_ms": 15000,
+    });
+    let stdout_page = run_embedded_python(
+        "REACH_PAGE_TEXT_PAYLOAD",
+        &payload_page,
+        reach_cli::docker::PAGE_TEXT_SCRIPT,
+    );
+    let parsed_page = last_json(&stdout_page);
+    assert_eq!(
+        parsed_page["status"], "ok",
+        "page_text not ok: {stdout_page}"
+    );
+    let text = parsed_page["text"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("reach=yes"),
+        "cookie not shared across screens: {text}"
+    );
 }
 
 // ═══════════════════════════════════════════════════════════

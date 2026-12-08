@@ -1,5 +1,6 @@
 use clap::Args;
 use colored::Colorize;
+use reach_cli::config::ReachConfig;
 use reach_cli::docker::DockerClient;
 use std::io::Write;
 
@@ -8,14 +9,20 @@ pub struct ScreenshotArgs {
     /// Sandbox name or container ID
     pub target: String,
 
+    /// Screen index (0, 1, ...)
+    #[arg(long, default_value = "0")]
+    pub screen: u32,
+
     /// Output file path (default: stdout as base64)
     #[arg(long, short)]
     pub output: Option<String>,
 }
 
 pub async fn run(args: ScreenshotArgs) -> anyhow::Result<()> {
-    let docker = DockerClient::new()?;
-    let png_bytes = docker.screenshot(&args.target).await?;
+    let cfg = ReachConfig::load();
+    let docker = DockerClient::new(cfg.docker.socket_path())?;
+    let display = reach_cli::tools::display_for(args.screen);
+    let png_bytes = docker.screenshot(&args.target, &display).await?;
 
     match args.output {
         Some(path) => {

@@ -5,6 +5,7 @@ members = [
     "crates/reach-cdp",
     "crates/reach-cli",
     "crates/reach-scraper",
+    "crates/reach-secrets",
     "crates/reach-supervisor",
 ]
 

@@ -56,6 +56,15 @@ fn mcp_initialize_default_has_correct_protocol_version() {
     assert_eq!(init.server_info.name, "reach");
 }
 
+#[test]
+fn initialize_result_serializes_camel_case_per_mcp_spec() {
+    let v = serde_json::to_value(McpInitializeResult::default()).unwrap();
+    assert_eq!(v["protocolVersion"], "2024-11-05");
+    assert!(v["serverInfo"]["name"].is_string());
+    assert_eq!(v["capabilities"]["tools"]["listChanged"], false);
+    assert!(v.get("protocol_version").is_none());
+}
+
 // ═══════════════════════════════════════════════════════════
 // Tool definitions — completeness and schema correctness
 // ═══════════════════════════════════════════════════════════
@@ -63,7 +72,7 @@ fn mcp_initialize_default_has_correct_protocol_version() {
 #[test]
 fn all_tools_are_registered() {
     let tools = tool_definitions();
-    assert_eq!(tools.len(), 22);
+    assert_eq!(tools.len(), 23);
 
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
     assert!(names.contains(&"screenshot"));
@@ -88,6 +97,27 @@ fn all_tools_are_registered() {
     assert!(names.contains(&"scrape_resilient"));
     assert!(names.contains(&"stealth_apply"));
     assert!(names.contains(&"scrape_search"));
+    assert!(names.contains(&"live_view"));
+}
+
+#[test]
+fn every_tool_accepts_screen() {
+    for t in tool_definitions() {
+        assert!(
+            t.input_schema["properties"].get("screen").is_some(),
+            "{} lacks screen",
+            t.name
+        );
+    }
+}
+
+#[test]
+fn live_view_tool_is_registered_and_has_no_required_fields() {
+    let tool = tool_definitions()
+        .into_iter()
+        .find(|t| t.name == "live_view")
+        .unwrap();
+    assert!(tool.input_schema.get("required").is_none());
 }
 
 #[test]

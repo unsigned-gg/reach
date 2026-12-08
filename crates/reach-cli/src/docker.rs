@@ -4,7 +4,9 @@ use bollard::container::{
     StopContainerOptions,
 };
 use bollard::exec::{CreateExecOptions, StartExecResults};
-use bollard::models::{HostConfig, Mount, MountTypeEnum, PortBinding};
+use bollard::models::{
+    ContainerInspectResponse, HostConfig, Mount, MountTypeEnum, PortBinding, RestartPolicyNameEnum,
+};
 use futures::StreamExt;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -14,15 +16,56 @@ use std::time::Duration;
 // Sandbox configuration
 // ═══════════════════════════════════════════════════════════
 
-#[derive(Debug, Clone)]
+/// Path inside the container where the durable workspace mount lands.
+pub const WORKSPACE_CONTAINER_PATH: &str = "/workspace";
+
+#[derive(Clone)]
 pub struct SandboxConfig {
     pub name: String,
     pub image: String,
     pub resolution: Resolution,
     pub shm_size: u64,
     pub ports: SandboxPorts,
+    pub screens: u32,
     /// Optional persistent Chrome profile mount.
     pub profile: Option<ProfileMount>,
+    /// Host directory bind-mounted at `/workspace` (durable files).
+    pub workspace: Option<PathBuf>,
+    /// Hard memory cap in bytes.
+    pub memory: Option<u64>,
+    /// Docker restart policy `unless-stopped` (always-on Agent Computer).
+    pub restart_unless_stopped: bool,
+    /// Optional VNC password. When set, `x11vnc` requires it and noVNC
+    /// prompts for it in the browser. `None` disables VNC auth entirely.
+    ///
+    /// Never logged, never put in a container label — round-tripped for
+    /// `recreate` via the container's `VNC_PASSWORD` env var instead.
+    ///
+    /// Note: because the password is passed via the container's `VNC_PASSWORD`
+    /// environment variable, it is visible to any process or user with access
+    /// to `docker inspect`.
+    pub vnc_password: Option<String>,
+}
+
+impl std::fmt::Debug for SandboxConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxConfig")
+            .field("name", &self.name)
+            .field("image", &self.image)
+            .field("resolution", &self.resolution)
+            .field("shm_size", &self.shm_size)
+            .field("ports", &self.ports)
+            .field("screens", &self.screens)
+            .field("profile", &self.profile)
+            .field("workspace", &self.workspace)
+            .field("memory", &self.memory)
+            .field("restart_unless_stopped", &self.restart_unless_stopped)
+            .field(
+                "vnc_password",
+                &self.vnc_password.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// Bind mount that backs a persistent Chrome profile.
@@ -113,9 +156,14 @@ impl Default for SandboxConfig {
                 width: 1280,
                 height: 720,
             },
-            shm_size: 2 * 1024 * 1024 * 1024,
+            shm_size: 512 * 1024 * 1024,
             ports: SandboxPorts::default(),
+            screens: 1,
             profile: None,
+            workspace: None,
+            memory: None,
+            restart_unless_stopped: true,
+            vnc_password: None,
         }
     }
 }
@@ -161,6 +209,7 @@ pub struct SandboxPortMapping {
     pub novnc: Option<u16>,
     pub health: Option<u16>,
     pub browserd: Option<u16>,
+    pub screens: u32,
     /// Extra (host_port, container_port) pairs published by the user via
     /// `--extra-port`. Empty when no extras were requested.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -185,7 +234,10 @@ impl Labels {
     pub const NAME: &str = "reach.name";
     pub const CREATED: &str = "reach.created";
     pub const RESOLUTION: &str = "reach.resolution";
+    pub const SCREENS: &str = "reach.screens";
     pub const PROFILE: &str = "reach.profile";
+    pub const PROFILE_HOST: &str = "reach.profile_host";
+    pub const WORKSPACE: &str = "reach.workspace";
 
     pub fn for_sandbox(config: &SandboxConfig) -> HashMap<String, String> {
         let mut labels = HashMap::new();
@@ -193,8 +245,16 @@ impl Labels {
         labels.insert(Self::NAME.into(), config.name.clone());
         labels.insert(Self::CREATED.into(), chrono::Utc::now().to_rfc3339());
         labels.insert(Self::RESOLUTION.into(), config.resolution.to_string());
+        labels.insert(Self::SCREENS.into(), config.screens.to_string());
         if let Some(profile) = &config.profile {
             labels.insert(Self::PROFILE.into(), profile.name.clone());
+            labels.insert(
+                Self::PROFILE_HOST.into(),
+                profile.host_path.to_string_lossy().into_owned(),
+            );
+        }
+        if let Some(ws) = &config.workspace {
+            labels.insert(Self::WORKSPACE.into(), ws.to_string_lossy().into_owned());
         }
         labels
     }
@@ -206,18 +266,168 @@ impl Labels {
     }
 }
 
+fn bind(source: &std::path::Path, target: &str) -> Mount {
+    Mount {
+        target: Some(target.to_string()),
+        source: Some(source.to_string_lossy().into_owned()),
+        typ: Some(MountTypeEnum::BIND),
+        read_only: Some(false),
+        ..Default::default()
+    }
+}
+
+/// Bind mounts for a sandbox: persistent Chrome profile and `/workspace`.
+pub fn build_mounts(config: &SandboxConfig) -> Vec<Mount> {
+    let mut v = Vec::new();
+    if let Some(p) = &config.profile {
+        v.push(bind(&p.host_path, &p.container_path));
+    }
+    if let Some(ws) = &config.workspace {
+        v.push(bind(ws, WORKSPACE_CONTAINER_PATH));
+    }
+    v
+}
+
+fn is_known_port(port: u16, screens: u32) -> bool {
+    port == 8400
+        || port == 8401
+        || (5900..5900 + screens as u16).contains(&port)
+        || (6080..6080 + screens as u16).contains(&port)
+}
+
+/// Rebuild a [`SandboxConfig`] from a live container's inspect output
+/// (labels + `HostConfig`), so `recreate` can tear a container down and
+/// recreate it with the same settings and volumes.
+///
+/// `fallback_profile_dir` is used only when the container predates the
+/// `reach.profile_host` label (i.e. it has `reach.profile` but not the
+/// host path) — the profile host path is then re-derived from the
+/// standard `<fallback_profile_dir>/<name>` layout.
+pub fn config_from_inspect(
+    resp: &ContainerInspectResponse,
+    fallback_profile_dir: &std::path::Path,
+) -> Result<SandboxConfig> {
+    let cfg = resp
+        .config
+        .as_ref()
+        .context("inspect response missing Config")?;
+    let host_config = resp
+        .host_config
+        .as_ref()
+        .context("inspect response missing HostConfig")?;
+    let labels = cfg.labels.clone().unwrap_or_default();
+
+    let name = labels
+        .get(Labels::NAME)
+        .cloned()
+        .context("container missing reach.name label")?;
+    let image = cfg.image.clone().context("container missing image")?;
+    let resolution = labels
+        .get(Labels::RESOLUTION)
+        .map(|s| Resolution::parse(s))
+        .transpose()?
+        .context("container missing reach.resolution label")?;
+    let screens: u32 = labels
+        .get(Labels::SCREENS)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+
+    let port_bindings = host_config.port_bindings.clone().unwrap_or_default();
+    let host_port = |container_port: &str| -> Option<u16> {
+        port_bindings
+            .get(container_port)
+            .and_then(|v| v.as_ref())
+            .and_then(|v| v.first())
+            .and_then(|pb| pb.host_port.as_ref())
+            .and_then(|p| p.parse().ok())
+    };
+
+    let ports = SandboxPorts {
+        vnc: host_port("5900/tcp").unwrap_or(5900),
+        novnc: host_port("6080/tcp").unwrap_or(6080),
+        health: host_port("8400/tcp").unwrap_or(8400),
+        browserd: host_port("8401/tcp").unwrap_or(8401),
+        extra: port_bindings
+            .iter()
+            .filter_map(|(container_port, bindings)| {
+                let cp: u16 = container_port.trim_end_matches("/tcp").parse().ok()?;
+                if is_known_port(cp, screens) {
+                    return None;
+                }
+                let host_port: u16 = bindings
+                    .as_ref()?
+                    .first()?
+                    .host_port
+                    .as_ref()?
+                    .parse()
+                    .ok()?;
+                Some((host_port, cp))
+            })
+            .collect(),
+    };
+
+    let memory = host_config.memory.filter(|m| *m > 0).map(|m| m as u64);
+    let shm_size = host_config
+        .shm_size
+        .filter(|s| *s > 0)
+        .map(|s| s as u64)
+        .unwrap_or(SandboxConfig::default().shm_size);
+    let restart_unless_stopped = host_config
+        .restart_policy
+        .as_ref()
+        .and_then(|rp| rp.name)
+        .map(|n| n == RestartPolicyNameEnum::UNLESS_STOPPED)
+        .unwrap_or(false);
+
+    let workspace = labels.get(Labels::WORKSPACE).map(PathBuf::from);
+
+    let vnc_password = cfg
+        .env
+        .as_ref()
+        .into_iter()
+        .flatten()
+        .find_map(|e| e.strip_prefix("VNC_PASSWORD=").map(String::from))
+        .filter(|s| !s.is_empty());
+
+    let profile = labels.get(Labels::PROFILE).map(|name| {
+        let host_path = labels
+            .get(Labels::PROFILE_HOST)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| ProfileMount::host_path_for(fallback_profile_dir, name));
+        ProfileMount {
+            name: name.clone(),
+            host_path,
+            container_path: ProfileMount::container_path_for(name),
+        }
+    });
+
+    Ok(SandboxConfig {
+        name,
+        image,
+        resolution,
+        shm_size,
+        ports,
+        screens,
+        profile,
+        workspace,
+        memory,
+        restart_unless_stopped,
+        vnc_password,
+    })
+}
+
 // ═══════════════════════════════════════════════════════════
 // Docker client
 // ═══════════════════════════════════════════════════════════
 
 /// Resolve an override before falling back to Bollard's platform-local default.
-pub fn resolve_docker_socket(explicit: &str) -> Option<String> {
+pub fn resolve_docker_socket(explicit: Option<&str>) -> Option<String> {
     let config_dir = std::env::var_os("DOCKER_CONFIG")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".docker")));
     resolve_docker_socket_with_env(
-        explicit,
+        explicit.unwrap_or(""),
         std::env::var("DOCKER_HOST").ok().as_deref(),
         std::env::var("DOCKER_CONTEXT").ok().as_deref(),
         config_dir.as_deref(),
@@ -236,10 +446,11 @@ pub fn resolve_docker_socket_with_env(
     config_dir: Option<&std::path::Path>,
     runtime_dir: Option<&std::path::Path>,
 ) -> Option<String> {
-    if !explicit.is_empty() {
-        return Some(explicit.to_owned());
+    let explicit_trimmed = explicit.trim();
+    if !explicit_trimmed.is_empty() {
+        return Some(explicit_trimmed.to_owned());
     }
-    if let Some(host) = docker_host.filter(|host| !host.is_empty()) {
+    if let Some(host) = docker_host.map(str::trim).filter(|host| !host.is_empty()) {
         return Some(host.to_owned());
     }
     if let Some(dir) = config_dir {
@@ -289,9 +500,8 @@ pub struct DockerClient {
 }
 
 impl DockerClient {
-    pub fn new() -> Result<Self> {
-        let config = crate::config::ReachConfig::load();
-        let client = match resolve_docker_socket(&config.docker.socket) {
+    pub fn new(socket: Option<&str>) -> Result<Self> {
+        let client = match resolve_docker_socket(socket) {
             Some(host)
                 if host.starts_with("tcp://")
                     || host.starts_with("http://")
@@ -316,20 +526,27 @@ impl DockerClient {
 
         let port_bindings = {
             let mut map: HashMap<String, Option<Vec<PortBinding>>> = HashMap::new();
-            map.insert(
-                "5900/tcp".into(),
-                Some(vec![PortBinding {
-                    host_ip: Some(HOST_BIND_ADDR.into()),
-                    host_port: Some(config.ports.vnc.to_string()),
-                }]),
-            );
-            map.insert(
-                "6080/tcp".into(),
-                Some(vec![PortBinding {
-                    host_ip: Some(HOST_BIND_ADDR.into()),
-                    host_port: Some(config.ports.novnc.to_string()),
-                }]),
-            );
+            for i in 0..config.screens {
+                let vnc_container = 5900 + i;
+                let novnc_container = 6080 + i;
+                let vnc_host = config.ports.vnc + i as u16;
+                let novnc_host = config.ports.novnc + i as u16;
+
+                map.insert(
+                    format!("{vnc_container}/tcp"),
+                    Some(vec![PortBinding {
+                        host_ip: Some(HOST_BIND_ADDR.into()),
+                        host_port: Some(vnc_host.to_string()),
+                    }]),
+                );
+                map.insert(
+                    format!("{novnc_container}/tcp"),
+                    Some(vec![PortBinding {
+                        host_ip: Some(HOST_BIND_ADDR.into()),
+                        host_port: Some(novnc_host.to_string()),
+                    }]),
+                );
+            }
             map.insert(
                 "8400/tcp".into(),
                 Some(vec![PortBinding {
@@ -356,44 +573,60 @@ impl DockerClient {
             map
         };
 
-        let mounts = if let Some(profile) = &config.profile {
-            // Ensure the host directory exists so the bind mount succeeds.
-            std::fs::create_dir_all(&profile.host_path).with_context(|| {
-                format!(
-                    "failed to create profile dir {}",
-                    profile.host_path.display()
-                )
-            })?;
-            Some(vec![Mount {
-                target: Some(profile.container_path.clone()),
-                source: Some(profile.host_path.to_string_lossy().into_owned()),
-                typ: Some(MountTypeEnum::BIND),
-                read_only: Some(false),
-                ..Default::default()
-            }])
-        } else {
-            None
-        };
+        for dir in config
+            .profile
+            .iter()
+            .map(|p| &p.host_path)
+            .chain(config.workspace.iter())
+        {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("failed to create host dir {}", dir.display()))?;
+        }
+        let mounts = build_mounts(&config);
 
         let host_config = HostConfig {
             port_bindings: Some(port_bindings),
             shm_size: Some(config.shm_size as i64),
-            mounts,
+            memory: config.memory.map(|m| m as i64),
+            restart_policy: config.restart_unless_stopped.then_some(
+                bollard::models::RestartPolicy {
+                    name: Some(bollard::models::RestartPolicyNameEnum::UNLESS_STOPPED),
+                    maximum_retry_count: None,
+                },
+            ),
+            mounts: if mounts.is_empty() {
+                None
+            } else {
+                Some(mounts)
+            },
+            cap_drop: Some(vec!["ALL".to_string()]),
+            security_opt: Some(vec!["no-new-privileges:true".to_string()]),
             ..Default::default()
         };
+
+        let mut env = vec![
+            format!("WIDTH={}", config.resolution.width),
+            format!("HEIGHT={}", config.resolution.height),
+            format!("REACH_SCREENS={}", config.screens),
+        ];
+        if config.workspace.is_some() {
+            env.push(format!("REACH_WORKSPACE={WORKSPACE_CONTAINER_PATH}"));
+        }
+        if let Some(pw) = config.vnc_password.as_deref().filter(|s| !s.is_empty()) {
+            env.push(format!("VNC_PASSWORD={pw}"));
+        }
 
         let container_config = Config {
             image: Some(config.image.clone()),
             labels: Some(labels),
             host_config: Some(host_config),
-            env: Some(vec![
-                format!("WIDTH={}", config.resolution.width),
-                format!("HEIGHT={}", config.resolution.height),
-            ]),
+            env: Some(env),
             exposed_ports: Some({
                 let mut m = HashMap::new();
-                m.insert("5900/tcp".into(), HashMap::new());
-                m.insert("6080/tcp".into(), HashMap::new());
+                for i in 0..config.screens {
+                    m.insert(format!("{}/tcp", 5900 + i), HashMap::new());
+                    m.insert(format!("{}/tcp", 6080 + i), HashMap::new());
+                }
                 m.insert("8400/tcp".into(), HashMap::new());
                 for (_, container_port) in &config.ports.extra {
                     m.insert(format!("{container_port}/tcp"), HashMap::new());
@@ -431,6 +664,7 @@ impl DockerClient {
                 novnc: Some(config.ports.novnc),
                 health: Some(config.ports.health),
                 browserd: Some(config.ports.browserd),
+                screens: config.screens,
                 extra: config.ports.extra.clone(),
             },
             created_at: chrono::Utc::now().to_rfc3339(),
@@ -483,7 +717,12 @@ impl DockerClient {
                     .map(SandboxStatus::from)
                     .unwrap_or(SandboxStatus::Unknown);
 
-                let ports = extract_ports(&c.ports.unwrap_or_default());
+                let screens: u32 = labels
+                    .get(Labels::SCREENS)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(1);
+                let mut ports = extract_ports(&c.ports.unwrap_or_default());
+                ports.screens = screens;
 
                 Sandbox {
                     name,
@@ -554,14 +793,16 @@ impl DockerClient {
         })
     }
 
-    pub async fn screenshot(&self, target: &str) -> Result<Vec<u8>> {
+    pub async fn screenshot(&self, target: &str, display: &str) -> Result<Vec<u8>> {
         let out = self
             .exec(
                 target,
                 &[
                     "bash".into(),
                     "-c".into(),
-                    "scrot -z /tmp/_reach_shot.png && base64 -w 0 /tmp/_reach_shot.png && rm /tmp/_reach_shot.png".into(),
+                    format!(
+                        "DISPLAY={display} scrot -z /tmp/_reach_shot.png && base64 -w 0 /tmp/_reach_shot.png && rm /tmp/_reach_shot.png"
+                    ),
                 ],
             )
             .await?;
@@ -593,14 +834,20 @@ impl DockerClient {
             "selector": opts.selector,
             "timeout_ms": opts.timeout_ms,
             "user_data_dir": opts.user_data_dir,
+            "hydrated_cookies": opts.hydrated_cookies,
         });
 
         let payload_str =
             serde_json::to_string(&payload).context("failed to serialize page_text payload")?;
 
         // Pass the JSON via stdin-style env var to dodge shell quoting hell.
+        let display_prefix = opts
+            .display
+            .as_deref()
+            .map(|d| format!("DISPLAY={d} "))
+            .unwrap_or_default();
         let cmd = format!(
-            "REACH_PAGE_TEXT_PAYLOAD={} python3 -c {}",
+            "{display_prefix}REACH_PAGE_TEXT_PAYLOAD={} python3 -c {}",
             shell_single_quote(&payload_str),
             shell_single_quote(PAGE_TEXT_SCRIPT),
         );
@@ -644,14 +891,21 @@ impl DockerClient {
             "wait_for_url_contains": opts.wait_for_url_contains,
             "timeout_seconds": opts.timeout_seconds,
             "user_data_dir": opts.user_data_dir,
+            "storage_state": opts.storage_state,
+            "reason": opts.reason,
             "headless": false,
         });
 
         let payload_str =
             serde_json::to_string(&payload).context("failed to serialize auth_handoff payload")?;
 
+        let display_prefix = opts
+            .display
+            .as_deref()
+            .map(|d| format!("DISPLAY={d} "))
+            .unwrap_or_default();
         let cmd = format!(
-            "REACH_AUTH_HANDOFF_PAYLOAD={} python3 -c {}",
+            "{display_prefix}REACH_AUTH_HANDOFF_PAYLOAD={} python3 -c {}",
             shell_single_quote(&payload_str),
             shell_single_quote(AUTH_HANDOFF_SCRIPT),
         );
@@ -676,6 +930,41 @@ impl DockerClient {
             "auth_handoff returned malformed output: {}",
             out.stdout.trim()
         ))
+    }
+
+    /// Rebuild the [`SandboxConfig`] that produced `target`, reading it back
+    /// from Docker's inspect output (labels + `HostConfig`).
+    pub async fn inspect_config(&self, target: &str) -> Result<SandboxConfig> {
+        let sandbox = self.find(target).await?;
+        let resp = self
+            .client
+            .inspect_container(&sandbox.container_id, None)
+            .await
+            .context("failed to inspect container")?;
+        let fallback_profile_dir = crate::config::ReachConfig::load()
+            .sandbox
+            .resolved_profile_dir();
+        config_from_inspect(&resp, &fallback_profile_dir)
+    }
+
+    /// Recreate `target`: read back its config and volumes, destroy the
+    /// container, and create a fresh one with the same settings (host
+    /// bind mounts for `/workspace` and any persisted profile are
+    /// untouched, since `destroy` only removes the container).
+    pub async fn recreate(&self, target: &str, image: Option<String>) -> Result<Sandbox> {
+        let mut config = self.inspect_config(target).await?;
+        if let Some(image) = image {
+            config.image = image;
+        }
+        let name = config.name.clone();
+        self.destroy(target).await?;
+        self.create(config).await.with_context(|| {
+            format!(
+                "destroyed sandbox '{name}' but failed to recreate it; its workspace and \
+                 profile directories are intact — rerun `reach recreate` with a valid --image, \
+                 or `reach create --name {name} ...`"
+            )
+        })
     }
 
     pub async fn wait_healthy(&self, target: &str, timeout: Duration) -> Result<()> {
@@ -713,6 +1002,7 @@ fn extract_ports(ports: &[bollard::models::Port]) -> SandboxPortMapping {
         novnc: None,
         health: None,
         browserd: None,
+        screens: 1,
         extra: Vec::new(),
     };
 
@@ -746,6 +1036,8 @@ pub struct PageTextOptions {
     pub timeout_ms: u64,
     /// Persistent Chrome user data dir inside the container.
     pub user_data_dir: Option<String>,
+    pub display: Option<String>,
+    pub hydrated_cookies: Option<Vec<crate::profile::Cookie>>,
 }
 
 /// Parsed output from the embedded `page_text` Python helper.
@@ -760,6 +1052,8 @@ pub struct PageTextOutput {
     pub title: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
+    #[serde(default)]
+    pub cookies: Vec<crate::profile::Cookie>,
 }
 
 /// Inputs to [`DockerClient::auth_handoff`].
@@ -770,6 +1064,9 @@ pub struct AuthHandoffOptions {
     pub wait_for_url_contains: Option<String>,
     pub timeout_seconds: u64,
     pub user_data_dir: Option<String>,
+    pub display: Option<String>,
+    pub storage_state: Option<String>,
+    pub reason: Option<String>,
 }
 
 /// Parsed output from the embedded `auth_handoff` Python helper.
@@ -842,6 +1139,7 @@ wait_for = payload.get("wait_for")
 selector = payload.get("selector")
 timeout_ms = int(payload.get("timeout_ms") or 30000)
 user_data_dir = payload.get("user_data_dir")
+hydrated_cookies = payload.get("hydrated_cookies") or []
 
 if not url:
     print(json.dumps({"status": "error", "message": "missing url"}))
@@ -864,6 +1162,32 @@ try:
                 headless=False,
                 args=["--no-sandbox", "--disable-gpu", "--no-first-run"],
             )
+            if hydrated_cookies:
+                try:
+                    import time
+                    now = time.time()
+                    for c in hydrated_cookies:
+                        if c.get("expires", -1) <= 0:
+                            c["expires"] = int(now + 86400 * 30)
+                    ctx.add_cookies(hydrated_cookies)
+                except Exception:
+                    pass
+            has_cookies = any(os.path.exists(os.path.join(user_data_dir, sub)) for sub in ["Default/Network/Cookies", "Default/Cookies", "Cookies"])
+            state_file = "/workspace/.reach/state.json"
+            if not has_cookies and not hydrated_cookies and os.path.exists(state_file):
+                try:
+                    with open(state_file) as f:
+                        state = json.load(f)
+                    cookies = state.get("cookies", [])
+                    if cookies:
+                        import time
+                        now = time.time()
+                        for c in cookies:
+                            if c.get("expires", -1) <= 0:
+                                c["expires"] = int(now + 86400 * 30)
+                        ctx.add_cookies(cookies)
+                except Exception:
+                    pass
             page = ctx.new_page() if not ctx.pages else ctx.pages[0]
             owner = ctx
         else:
@@ -871,7 +1195,25 @@ try:
                 headless=False,
                 args=["--no-sandbox", "--disable-gpu", "--no-first-run"],
             )
-            page = browser.new_page()
+            state_file = "/workspace/.reach/state.json"
+            if os.path.exists(state_file):
+                try:
+                    ctx = browser.new_context(storage_state=state_file)
+                except Exception:
+                    ctx = browser.new_context()
+            else:
+                ctx = browser.new_context()
+            if hydrated_cookies:
+                try:
+                    import time
+                    now = time.time()
+                    for c in hydrated_cookies:
+                        if c.get("expires", -1) <= 0:
+                            c["expires"] = int(now + 86400 * 30)
+                    ctx.add_cookies(hydrated_cookies)
+                except Exception:
+                    pass
+            page = ctx.new_page()
             owner = browser
 
         try:
@@ -890,11 +1232,17 @@ try:
             else:
                 text = page.locator("body").inner_text()
 
+            try:
+                cookies_out = ctx.cookies()
+            except Exception:
+                cookies_out = []
+
             result = {
                 "status": "ok",
                 "url": page.url,
                 "title": page.title(),
                 "text": text,
+                "cookies": cookies_out,
             }
         finally:
             try:
@@ -923,7 +1271,7 @@ url = payload.get("url")
 wait_for_selector = payload.get("wait_for_selector")
 wait_for_url_contains = payload.get("wait_for_url_contains")
 timeout_seconds = int(payload.get("timeout_seconds") or 300)
-user_data_dir = payload.get("user_data_dir") or "/home/sandbox/.config/google-chrome-profiles/_reach_default"
+user_data_dir = payload.get("user_data_dir") or "/home/sandbox/.config/google-chrome-profiles/default"
 
 if not url:
     print(json.dumps({"status": "error", "message": "missing url"}))
@@ -947,6 +1295,35 @@ try:
             headless=False,
             args=["--no-sandbox", "--disable-gpu", "--no-first-run"],
         )
+        has_cookies = any(os.path.exists(os.path.join(user_data_dir, sub)) for sub in ["Default/Network/Cookies", "Default/Cookies", "Cookies"])
+        state_file = "/workspace/.reach/state.json"
+        storage_state_arg = payload.get("storage_state")
+        if storage_state_arg:
+            try:
+                state_data = json.loads(storage_state_arg) if isinstance(storage_state_arg, str) else storage_state_arg
+                cookies = state_data.get("cookies", []) if isinstance(state_data, dict) else []
+                if cookies:
+                    now = time.time()
+                    for c in cookies:
+                        if c.get("expires", -1) <= 0:
+                            c["expires"] = int(now + 86400 * 30)
+                    ctx.add_cookies(cookies)
+            except Exception:
+                pass
+        elif not has_cookies and os.path.exists(state_file):
+            try:
+                with open(state_file) as f:
+                    state = json.load(f)
+                cookies = state.get("cookies", [])
+                if cookies:
+                    now = time.time()
+                    for c in cookies:
+                        if c.get("expires", -1) <= 0:
+                            c["expires"] = int(now + 86400 * 30)
+                    ctx.add_cookies(cookies)
+            except Exception:
+                pass
+
         page = ctx.new_page() if not ctx.pages else ctx.pages[0]
 
         try:
@@ -983,6 +1360,13 @@ try:
             except Exception:
                 pass
             time.sleep(1)
+
+        if matched:
+            try:
+                os.makedirs("/workspace/.reach", exist_ok=True)
+                ctx.storage_state(path="/workspace/.reach/state.json")
+            except Exception:
+                pass
 
         result = {
             "status": "authenticated" if matched else "timeout",

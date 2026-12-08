@@ -15,6 +15,10 @@ path = "src/lib.rs"
 name = "reach"
 path = "src/main.rs"
 
+[[bin]]
+name = "agent-computer"
+path = "src/bin/agent_computer.rs"
+
 [dependencies]
 tokio.workspace = true
 serde.workspace = true
@@ -23,8 +27,9 @@ axum.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
+reach-secrets = { path = "../reach-secrets" }
 
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 bollard = "0.18"
 tower = "0.5"
 base64 = "0.22"
@@ -40,3 +45,6 @@ colored = "3"
 reqwest = { version = "0.13.3", features = ["json"] }
 reach-cdp = { path = "../reach-cdp" }
 reach-scraper = { path = "../reach-scraper" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+fs4 = { version = "1.1.0", features = ["sync"] }
+libc = "0.2"
